@@ -21,9 +21,11 @@ This document provides context for AI coding agents working on the planner-omnif
 - Arrow functions
 - Template literals
 - Destructuring, spread operators
-- Array methods (map, filter, find, forEach)
-- Promises
+- Array methods (map, filter, find) - **Note**: `forEach` cannot be made async
+- Promises and `async`/`await`
 - All modern JavaScript features
+
+**⚠️ Important**: Cannot use `await` inside `forEach` callbacks. Use `for...of` or traditional `for` loops instead when you need to await async operations.
 
 ### The ONE Critical Constraint
 
@@ -57,9 +59,10 @@ This document provides context for AI coding agents working on the planner-omnif
 
 2. **Device Code Flow** - OAuth flow for devices without browsers
    - User visits URL and enters code
-   - Plugin polls for authorization
+   - Plugin checks authorization after user confirms (single check, not polling)
    - Returns access token and refresh token
    - More complex than API token but necessary for Microsoft Graph
+   - **Note**: OmniFocus doesn't support timers, so we can't poll. User must complete auth before clicking OK.
 
 3. **OmniFocus Credentials API** - Secure storage in macOS Keychain
    ```javascript
@@ -81,7 +84,9 @@ This document provides context for AI coding agents working on the planner-omnif
    - Check for existing tokens in Keychain
    - If missing or expired, initiate Device Code Flow
    - Display URL and code to user
-   - Poll for authorization (every 5 seconds)
+   - User completes authorization in browser
+   - User clicks OK in alert after authorizing
+   - Plugin checks for token (single request, not polling)
    - Store access token and refresh token in Keychain
    - Token refresh happens automatically when expired
 
@@ -92,8 +97,16 @@ This document provides context for AI coding agents working on the planner-omnif
    - Use Bearer token authentication
 
 3. **Task Synchronization**
-   - **Existing tasks**: Mark incomplete, update due dates if enabled
-   - **New tasks**: Create in OmniFocus inbox with tag, note, optional due date
+   - **Existing tasks**: 
+     - Sync completion status (mark complete/incomplete based on Planner)
+     - Update descriptions/notes if enabled
+     - Update due dates if enabled
+   - **New tasks**: 
+     - Create in OmniFocus inbox with tag
+     - Add URL to task in note
+     - Add description if enabled and available
+     - Set due date if enabled and available
+     - Mark complete if already complete in Planner
    - **Removed tasks**: Mark complete if no incomplete children
 
 4. **Error Handling**
@@ -171,6 +184,8 @@ const credentialKey = "planner-default";  // Keychain identifier
 const omnifocusTagToUse = "planner";  // Tag for synced tasks
 const plannerFilter = "all";  // "all", "plan:PLAN_ID", or "bucket:BUCKET_ID"
 const syncDueDates = true;  // Sync Planner due dates to OmniFocus
+const syncCompletionStatus = true;  // Sync completion status from Planner to OmniFocus
+const syncDescriptions = true;  // Sync task descriptions/notes from Planner to OmniFocus
 ```
 
 ### Required Azure AD App Registration
@@ -198,9 +213,33 @@ When `true`:
 - Updates `existingTask.dueDate` for existing tasks
 - Clears `dueDate` if Planner task has none
 
-When `false` (default):
+When `false`:
 - Doesn't request dueDateTime field
 - No due date operations
+
+### syncCompletionStatus Behavior
+
+When `true` (default):
+- Checks `percentComplete` field (0 = incomplete, 100 = complete)
+- Marks OmniFocus tasks complete when Planner tasks are complete
+- Reopens OmniFocus tasks when Planner tasks are uncompleted
+- New tasks created as complete if already complete in Planner
+
+When `false`:
+- Always marks existing tasks as incomplete (old behavior)
+- Doesn't sync completion status
+
+### syncDescriptions Behavior
+
+When `true` (default):
+- Fetches task details via `/planner/tasks/{taskId}/details` for each task
+- Adds description to OmniFocus note (below URL)
+- Updates description for existing tasks on each sync
+- **Performance impact**: Makes one additional API call per task
+
+When `false`:
+- Doesn't fetch or sync descriptions
+- Faster sync, minimal notes (only URL and metadata)
 
 ## Common Issues & Solutions
 
