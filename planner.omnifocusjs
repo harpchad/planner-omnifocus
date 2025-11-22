@@ -1,0 +1,551 @@
+/*{
+  "type": "action",
+  "targets": ["omnifocus"],
+  "author": "Chad Harp",
+  "identifier": "com.harpchad.omnifocus.sync.planner",
+  "version": "1.0",
+  "description": "Microsoft Planner-OmniFocus sync with OAuth Device Code Flow authentication",
+  "label": "📋 Planner: Sync",
+  "shortLabel": "Planner: sync"
+}*/
+(() => {
+  const credentials = new Credentials();
+  
+  // Helper function to check if token is expired
+  const isTokenExpired = (expiresAt) => {
+    if (!expiresAt) return true;
+    // Add 5 minute buffer to avoid using tokens about to expire
+    const bufferMs = 5 * 60 * 1000;
+    return Date.now() + bufferMs >= expiresAt;
+  };
+  
+  // Helper function to initiate Device Code Flow
+  const initiateDeviceCodeFlow = async (clientId, tenantId, scopes) => {
+    const deviceCodeUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/devicecode`;
+    const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+    
+    console.log("DEBUG: Starting Device Code Flow...");
+    
+    // Step 1: Request device code
+    const deviceCodeBody = `client_id=${encodeURIComponent(clientId)}&scope=${encodeURIComponent(scopes)}`;
+    const deviceCodeRequest = URL.FetchRequest.fromString(deviceCodeUrl);
+    deviceCodeRequest.method = "POST";
+    deviceCodeRequest.headers = { "Content-Type": "application/x-www-form-urlencoded" };
+    deviceCodeRequest.bodyString = deviceCodeBody;
+    
+    const deviceCodeResponse = await deviceCodeRequest.fetch();
+    
+    if (deviceCodeResponse.statusCode !== 200) {
+      throw new Error(`Failed to get device code: ${deviceCodeResponse.statusCode}\n${deviceCodeResponse.bodyString}`);
+    }
+    
+    const deviceCodeData = JSON.parse(deviceCodeResponse.bodyString);
+    const { device_code, user_code, verification_uri, message, interval, expires_in } = deviceCodeData;
+    
+    console.log(`DEBUG: Device code received. Expires in ${expires_in} seconds.`);
+    
+    // Display the device code to user
+    const alert = new Alert(
+      "Microsoft Authentication Required",
+      `${message}\n\n` +
+      `Code: ${user_code}\n` +
+      `URL: ${verification_uri}\n\n` +
+      `IMPORTANT:\n` +
+      `1. Open the URL in your browser NOW\n` +
+      `2. Enter the code and complete sign-in\n` +
+      `3. Wait until you see "Success" in the browser\n` +
+      `4. THEN click OK below\n\n` +
+      `Code expires in ${Math.floor(expires_in / 60)} minutes.`
+    );
+    alert.addOption("OK - I've Authorized");
+    alert.addOption("Cancel");
+    
+    const alertChoice = await alert.show();
+    if (alertChoice === 1) {
+      throw new Error("User cancelled authentication");
+    }
+    
+    // Step 2: Poll for token
+    console.log("DEBUG: User will authorize in browser. Waiting for completion...");
+    console.log(`DEBUG: Will poll every ${interval || 5} seconds for up to ${Math.floor(expires_in / 60)} minutes.`);
+    
+    // Note: OmniFocus plugins don't support async delays/timers during execution
+    // The user must complete authorization before clicking OK
+    // We'll poll immediately after they click OK
+    
+    const tokenBody = `client_id=${encodeURIComponent(clientId)}&` +
+      `grant_type=urn:ietf:params:oauth:grant-type:device_code&` +
+      `device_code=${encodeURIComponent(device_code)}`;
+    
+    const tokenRequest = URL.FetchRequest.fromString(tokenUrl);
+    tokenRequest.method = "POST";
+    tokenRequest.headers = { "Content-Type": "application/x-www-form-urlencoded" };
+    tokenRequest.bodyString = tokenBody;
+    
+    const tokenResponse = await tokenRequest.fetch();
+    
+    if (tokenResponse.statusCode === 200) {
+      const tokenData = JSON.parse(tokenResponse.bodyString);
+      console.log("DEBUG: Successfully obtained access token");
+      return tokenData;
+    } else {
+      const errorData = JSON.parse(tokenResponse.bodyString);
+      if (errorData.error === "authorization_pending") {
+        throw new Error("Authorization not completed yet.\n\nPlease:\n1. Visit the URL in your browser\n2. Enter the code\n3. Complete sign-in\n4. Wait a moment, then run the sync again");
+      } else if (errorData.error === "expired_token") {
+        throw new Error("Device code expired.\n\nPlease run the sync again to get a new code.");
+      } else {
+        throw new Error(`Token request failed: ${errorData.error}\n${errorData.error_description || ''}`);
+      }
+    }
+  };
+  
+  // Helper function to refresh access token
+  const refreshAccessToken = async (clientId, tenantId, refreshToken, scopes) => {
+    const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+    
+    console.log("DEBUG: Refreshing access token...");
+    
+    const tokenBody = `client_id=${encodeURIComponent(clientId)}&` +
+      `grant_type=refresh_token&` +
+      `refresh_token=${encodeURIComponent(refreshToken)}&` +
+      `scope=${encodeURIComponent(scopes)}`;
+    
+    const tokenRequest = URL.FetchRequest.fromString(tokenUrl);
+    tokenRequest.method = "POST";
+    tokenRequest.headers = { "Content-Type": "application/x-www-form-urlencoded" };
+    tokenRequest.bodyString = tokenBody;
+    
+    const tokenResponse = await tokenRequest.fetch();
+    
+    if (tokenResponse.statusCode === 200) {
+      const tokenData = JSON.parse(tokenResponse.bodyString);
+      console.log("DEBUG: Successfully refreshed access token");
+      return tokenData;
+    } else {
+      const errorMsg = tokenResponse.bodyString;
+      console.error(`ERROR: Failed to refresh token: ${errorMsg}`);
+      throw new Error("Token refresh failed");
+    }
+  };
+  
+  const action = new PlugIn.Action(async (selection, sender) => {
+    // Configuration
+    const tenantId = "3639b996-3e63-49bc-9f79-9ba63af2f0e3"; // Your Azure AD Tenant ID
+    const clientId = "7f71c859-cefe-44e7-851c-df4d98dc647f"; // Your Azure AD Application (client) ID
+    const credentialKey = "planner-default";
+    const omnifocusTagToUse = "planner";
+    const plannerFilter = "all"; // "all", "plan:PLAN_ID", or "bucket:BUCKET_ID"
+    const syncDueDates = true;
+    const syncCompletionStatus = true; // Sync completion status from Planner to OmniFocus
+    const syncDescriptions = true; // Sync task descriptions/notes from Planner to OmniFocus
+    const scopes = "Tasks.Read Tasks.ReadWrite offline_access";
+    
+    // Constants
+    const GRAPH_API_BASE = "https://graph.microsoft.com/v1.0";
+    const PLANNER_TASKS_ENDPOINT = "/me/planner/tasks";
+    const HTTP_OK = 200;
+    const HTTP_ERROR_THRESHOLD = 400;
+    const HTTP_UNAUTHORIZED = 401;
+    const HTTP_FORBIDDEN = 403;
+    const HTTP_NOT_FOUND = 404;
+    const CONTENT_TYPE_JSON = "application/json";
+    
+    try {
+      // Check if clientId has been configured
+      if (clientId === "YOUR_CLIENT_ID") {
+        new Alert(
+          "Configuration Required",
+          "Please configure your Azure AD Application (client) ID.\n\n" +
+          "1. Register an app at https://portal.azure.com\n" +
+          "2. Enable 'Allow public client flows'\n" +
+          "3. Add Tasks.Read and Tasks.ReadWrite permissions\n" +
+          "4. Replace 'YOUR_CLIENT_ID' in the plugin code\n\n" +
+          "See README.md for detailed instructions."
+        ).show();
+        return;
+      }
+      
+      // Retrieve or acquire OAuth tokens
+      let tokenData = null;
+      let needsNewToken = false;
+      
+      const credential = credentials.read(credentialKey);
+      
+      if (credential) {
+        try {
+          tokenData = JSON.parse(credential.password);
+          console.log("DEBUG: Loaded tokens from Keychain");
+          
+          // Check if token is expired
+          if (isTokenExpired(tokenData.expires_at)) {
+            console.log("DEBUG: Access token expired, refreshing...");
+            
+            try {
+              const newTokens = await refreshAccessToken(
+                clientId,
+                tenantId,
+                tokenData.refresh_token,
+                scopes
+              );
+              
+              // Update token data
+              tokenData = {
+                access_token: newTokens.access_token,
+                refresh_token: newTokens.refresh_token || tokenData.refresh_token,
+                expires_at: Date.now() + (newTokens.expires_in * 1000),
+                token_type: newTokens.token_type
+              };
+              
+              // Save updated tokens
+              credentials.write(credentialKey, "oauth_tokens", JSON.stringify(tokenData));
+              console.log("DEBUG: Tokens refreshed and saved");
+            } catch (refreshError) {
+              console.error("ERROR: Token refresh failed, need new device code flow");
+              needsNewToken = true;
+              credentials.remove(credentialKey);
+            }
+          } else {
+            const expiresIn = Math.floor((tokenData.expires_at - Date.now()) / 1000 / 60);
+            console.log(`DEBUG: Token is valid, expires in ${expiresIn} minutes`);
+          }
+        } catch (parseError) {
+          console.error("ERROR: Failed to parse stored tokens:", parseError);
+          needsNewToken = true;
+          credentials.remove(credentialKey);
+        }
+      } else {
+        console.log("DEBUG: No stored tokens found");
+        needsNewToken = true;
+      }
+      
+      // Initiate device code flow if needed
+      if (needsNewToken) {
+        const newTokens = await initiateDeviceCodeFlow(clientId, tenantId, scopes);
+        
+        tokenData = {
+          access_token: newTokens.access_token,
+          refresh_token: newTokens.refresh_token,
+          expires_at: Date.now() + (newTokens.expires_in * 1000),
+          token_type: newTokens.token_type
+        };
+        
+        credentials.write(credentialKey, "oauth_tokens", JSON.stringify(tokenData));
+        console.log("DEBUG: New tokens obtained and saved");
+      }
+      
+      // Build API URL based on filter
+      let apiUrl = `${GRAPH_API_BASE}${PLANNER_TASKS_ENDPOINT}`;
+      
+      // Note: The /me/planner/tasks endpoint returns all tasks assigned to the user
+      // Filtering by plan or bucket would require different endpoints:
+      // - By plan: /planner/plans/{planId}/tasks
+      // - By bucket: /planner/buckets/{bucketId}/tasks
+      // For now, we fetch all tasks and can add filtering later
+      
+      console.log(`DEBUG: Fetching tasks from: ${apiUrl}`);
+      
+      // Make API request
+      const request = URL.FetchRequest.fromString(apiUrl);
+      request.method = "GET";
+      request.headers = {
+        "Authorization": `Bearer ${tokenData.access_token}`,
+        "Content-Type": CONTENT_TYPE_JSON
+      };
+      
+      const response = await request.fetch();
+      
+      console.log(`DEBUG: Response status: ${response.statusCode}`);
+      console.log(`DEBUG: Response MIME type: ${response.mimeType}`);
+      
+      if (response.statusCode >= HTTP_ERROR_THRESHOLD) {
+        let errorMsg = `Microsoft Graph API error (${response.statusCode})`;
+        
+        if (response.statusCode === HTTP_UNAUTHORIZED) {
+          errorMsg += ": Authentication failed.\n\n";
+          errorMsg += "Your access token is invalid.\n";
+          errorMsg += "Clearing stored credentials...\n\n";
+          errorMsg += "Please run sync again to re-authenticate.";
+          
+          credentials.remove(credentialKey);
+        } else if (response.statusCode === HTTP_FORBIDDEN) {
+          errorMsg += ": Access forbidden.\n\n";
+          errorMsg += "Verify that your Azure AD app has Tasks.Read permission.";
+        } else if (response.statusCode === HTTP_NOT_FOUND) {
+          errorMsg += ": Endpoint not found.\n\n";
+          errorMsg += "The Microsoft Graph API endpoint may have changed.";
+        } else {
+          errorMsg += `\n\nResponse: ${response.bodyString.substring(0, 200)}`;
+        }
+        
+        throw new Error(errorMsg);
+      }
+      
+      if (response.mimeType !== CONTENT_TYPE_JSON) {
+        throw new Error(`Unexpected response type: ${response.mimeType}\n\nThis usually means the server returned an error page.`);
+      }
+      
+      let jsonResponse;
+      try {
+        jsonResponse = JSON.parse(response.bodyString);
+      } catch (parseError) {
+        throw new Error(`Failed to parse JSON response.\n\nResponse: ${response.bodyString.substring(0, 200)}`);
+      }
+      
+      const tasks = jsonResponse.value || [];
+      console.log(`DEBUG: Found ${tasks.length} tasks`);
+      
+      // Find or create the tag
+      const tag = tags.byName(omnifocusTagToUse) || flattenedTags.byName(omnifocusTagToUse) || new Tag(omnifocusTagToUse);
+      
+      if (!tag) {
+        throw new Error(`Could not create tag: ${omnifocusTagToUse}`);
+      }
+      
+      // Build map of existing OmniFocus tasks
+      const omnifocusTasks = {};
+      tag.tasks.forEach((task) => {
+        try {
+          // Extract task ID from note (stored as URL)
+          const noteLines = task.note.split('\n');
+          if (noteLines.length > 0) {
+            // Match new format: /task/{taskId}?tid= or old format: /tasks/{taskId}
+            const urlMatch = noteLines[0].match(/\/task\/([a-zA-Z0-9_-]+)(?:\?|$)/) || 
+                            noteLines[0].match(/\/tasks\/([a-zA-Z0-9_-]+)/);
+            if (urlMatch) {
+              const taskId = urlMatch[1];
+              omnifocusTasks[taskId] = task;
+              omnifocusTasks[taskId].plannerMatched = false;
+              console.log(`DEBUG: Found existing task: ${task.name} (ID: ${taskId})`);
+            } else {
+              console.log(`DEBUG: Could not extract task ID from: ${noteLines[0]}`);
+            }
+          }
+        } catch (e) {
+          console.error(`ERROR: Failed to parse task: ${task.name}`);
+        }
+      });
+      
+      let createdTasks = 0;
+      let updatedTasks = 0;
+      
+      // Process Planner tasks
+      for (let index = 0; index < tasks.length; index++) {
+        const task = tasks[index];
+        
+        if (!task || !task.id) {
+          console.error(`ERROR: Task at index ${index} is invalid`);
+          continue;
+        }
+        
+        const taskId = task.id;
+        const taskTitle = task.title || "Untitled Task";
+        
+        // Build proper Planner URL
+        // Format: https://planner.cloud.microsoft/webui/plan/{planId}/view/board/task/{taskId}?tid={tenantId}
+        const taskUrl = `https://planner.cloud.microsoft/webui/plan/${task.planId}/view/board/task/${taskId}?tid=${tenantId}`;
+        
+        // Log first task for debugging
+        if (index === 0) {
+          console.log(`DEBUG: First task keys: ${Object.keys(task).join(", ")}`);
+        }
+        
+        if (omnifocusTasks[taskId]) {
+          // Update existing task
+          const existingTask = omnifocusTasks[taskId];
+          existingTask.plannerMatched = true;
+          
+          // Check completion status (percentComplete: 0 = incomplete, 100 = complete)
+          const isComplete = task.percentComplete === 100;
+          
+          if (syncCompletionStatus) {
+            if (isComplete && !existingTask.completed) {
+              existingTask.markComplete();
+              console.log(`DEBUG: Marked task complete: ${taskTitle}`);
+              updatedTasks++;
+            } else if (!isComplete && existingTask.completed) {
+              existingTask.markIncomplete();
+              console.log(`DEBUG: Reopened task: ${taskTitle}`);
+              updatedTasks++;
+            } else if (!isComplete) {
+              // Task is still incomplete, just update it
+              updatedTasks++;
+            }
+          } else {
+            // Always mark incomplete if not syncing completion status
+            if (existingTask.completed) {
+              existingTask.markIncomplete();
+            }
+            updatedTasks++;
+          }
+          
+          // Update description if enabled
+          if (syncDescriptions) {
+            try {
+              const detailsUrl = `${GRAPH_API_BASE}/planner/tasks/${taskId}/details`;
+              const detailsRequest = URL.FetchRequest.fromString(detailsUrl);
+              detailsRequest.method = "GET";
+              detailsRequest.headers = {
+                "Authorization": `Bearer ${tokenData.access_token}`,
+                "Content-Type": CONTENT_TYPE_JSON
+              };
+              
+              const detailsResponse = await detailsRequest.fetch();
+              
+              if (detailsResponse.statusCode === HTTP_OK) {
+                const details = JSON.parse(detailsResponse.bodyString);
+                
+                // Rebuild note with URL and description
+                let note = taskUrl;
+                if (details.description && details.description.trim()) {
+                  note += `\n\n${details.description}`;
+                }
+                if (task.planId) {
+                  note += `\nPlan ID: ${task.planId}`;
+                }
+                if (task.bucketId) {
+                  note += `\nBucket ID: ${task.bucketId}`;
+                }
+                
+                existingTask.note = note;
+                console.log(`DEBUG: Updated description for ${taskTitle}`);
+              }
+            } catch (descError) {
+              console.error(`ERROR: Failed to fetch description for ${taskTitle}: ${descError.message}`);
+            }
+          }
+          
+          // Update due date if enabled and task is not complete
+          if (syncDueDates && !isComplete) {
+            if (task.dueDateTime) {
+              try {
+                const dueDate = new Date(task.dueDateTime);
+                existingTask.dueDate = dueDate;
+                console.log(`DEBUG: Updated due date for ${taskTitle}: ${dueDate}`);
+              } catch (e) {
+                console.error(`ERROR: Failed to parse due date for ${taskTitle}: ${e.message}`);
+              }
+            } else {
+              // Clear due date if Planner task has none
+              existingTask.dueDate = null;
+              console.log(`DEBUG: Cleared due date for ${taskTitle}`);
+            }
+          }
+        } else {
+          // Create new task
+          const newTask = new Task(taskTitle, inbox.beginning);
+          createdTasks++;
+          
+          newTask.addTag(tag);
+          
+          // Build note with URL and details
+          let note = taskUrl;
+          
+          // Fetch and add description if enabled
+          if (syncDescriptions) {
+            try {
+              const detailsUrl = `${GRAPH_API_BASE}/planner/tasks/${taskId}/details`;
+              const detailsRequest = URL.FetchRequest.fromString(detailsUrl);
+              detailsRequest.method = "GET";
+              detailsRequest.headers = {
+                "Authorization": `Bearer ${tokenData.access_token}`,
+                "Content-Type": CONTENT_TYPE_JSON
+              };
+              
+              const detailsResponse = await detailsRequest.fetch();
+              
+              if (detailsResponse.statusCode === HTTP_OK) {
+                const details = JSON.parse(detailsResponse.bodyString);
+                if (details.description && details.description.trim()) {
+                  note += `\n\n${details.description}`;
+                  console.log(`DEBUG: Added description for ${taskTitle}`);
+                }
+              }
+            } catch (descError) {
+              console.error(`ERROR: Failed to fetch description for ${taskTitle}: ${descError.message}`);
+            }
+          }
+          
+          // Add plan and bucket info if available
+          if (task.planId) {
+            note += `\nPlan ID: ${task.planId}`;
+          }
+          if (task.bucketId) {
+            note += `\nBucket ID: ${task.bucketId}`;
+          }
+          
+          newTask.note = note;
+          
+          // Check if task is already complete in Planner
+          const isComplete = syncCompletionStatus && task.percentComplete === 100;
+          if (isComplete) {
+            newTask.markComplete();
+            console.log(`DEBUG: Created task as complete: ${taskTitle}`);
+          }
+          
+          // Set due date if enabled and available (only if not complete)
+          if (syncDueDates && task.dueDateTime && !isComplete) {
+            try {
+              const dueDate = new Date(task.dueDateTime);
+              newTask.dueDate = dueDate;
+              console.log(`DEBUG: Set due date for ${taskTitle}: ${dueDate}`);
+            } catch (e) {
+              console.error(`ERROR: Failed to parse due date for ${taskTitle}: ${e.message}`);
+            }
+          }
+        }
+      }
+      
+      // Complete tasks that no longer exist in Planner
+      let completedTasks = 0;
+      Object.keys(omnifocusTasks).forEach((taskId) => {
+        const existingTask = omnifocusTasks[taskId];
+        if (!existingTask.plannerMatched) {
+          let canComplete = true;
+          
+          // Don't complete if task has incomplete children
+          if (existingTask.hasChildren) {
+            const children = existingTask.children;
+            for (let i = 0; i < children.length; i++) {
+              if (!children[i].completed) {
+                canComplete = false;
+                break;
+              }
+            }
+          }
+          
+          if (canComplete) {
+            existingTask.markComplete();
+            completedTasks++;
+          }
+        }
+      });
+      
+      new Alert(
+        "Planner Sync Complete",
+        `Synced Microsoft Planner tasks\n\n` +
+        `✓ Found ${tasks.length} tasks\n` +
+        `✓ Created ${createdTasks} new tasks\n` +
+        `✓ Updated ${updatedTasks} existing tasks\n` +
+        `✓ Completed ${completedTasks} removed tasks`
+      ).show();
+      
+      console.log(`SUCCESS: Planner sync complete. Found ${tasks.length}, Created ${createdTasks}, Updated ${updatedTasks}, Completed ${completedTasks}`);
+      
+    } catch (err) {
+      new Alert(
+        "Planner Sync Failed",
+        `Failed to sync Microsoft Planner\n\n` +
+        `Error: ${err.message}\n\n` +
+        "Check Console.app for details."
+      ).show();
+      
+      console.error(`ERROR: Planner sync failed: ${err.message}`);
+      console.error(err.stack);
+    }
+  });
+  
+  action.validate = (selection, sender) => true;
+  
+  return action;
+})();
